@@ -32,15 +32,20 @@
                     </thead>
                     <tbody>
                         {% for card_type, data in cards.items %}
-                            <tr class="bg-blue-50 font-semibold" id="estimate-content-{{ ym }}-{{ card_type }}">
-                                <td class="px-3 py-2 font-bold whitespace-wrap" colspan="2">{{ data.label }}</td>
+                            <tr class="bg-blue-50 font-semibold" id="estimate-content-{{ data.year_month }}-{{ data.card_key }}">
+                                <td class="px-3 py-2 font-bold whitespace-wrap" colspan="2">
+                                    {{ data.label }}
+                                    {% if data.split_carryover_total %}
+                                        <span class="text-xs font-normal text-gray-600 ml-2">（先月分割分 {{ data.split_carryover_total|yen }} / 今月分 {{ data.current_total|yen }}）</span>
+                                    {% endif %}
+                                </td>
                                 <td class="px-3 py-2 text-right whitespace-wrap">{{ data.total|yen }}</td>
                                 <td class="px-3 py-2 text-center">
                                     <form method="post" action="{% url 'budget_app:credit_estimates' %}" class="inline reflect-card-form">
                                         {% csrf_token %}
                                         <input type="hidden" name="action" value="reflect_card">
-                                        <input type="hidden" name="year_month" value="{% if '_bonus' in ym %}{{ ym|slice:':-6' }}{% else %}{{ ym }}{% endif %}">
-                                        <input type="hidden" name="card_type" value="{{ card_type }}">
+                                        <input type="hidden" name="year_month" value="{{ data.year_month }}">
+                                        <input type="hidden" name="card_type" value="{{ data.card_key }}">
                                         <input type="hidden" name="total_amount" value="{{ data.total|stringformat:'d' }}">
                                         <input type="hidden" name="manual_total" value="{{ data.manual_total|stringformat:'d' }}">
                                         <input type="hidden" name="default_total" value="{{ data.default_total|stringformat:'d' }}">
@@ -134,17 +139,23 @@
             <div id="estimate-content-mobile-{{ ym }}" class="md:hidden p-4 space-y-6">
                 {% for card_type, data in cards.items %}
                     <!-- カード種別ヘッダー（常に表示） -->
-                    <div id="estimate-content-mobile-{{ ym }}-{{ card_type }}">
+                    <div id="estimate-content-mobile-{{ data.year_month }}-{{ data.card_key }}">
                         <div class="bg-gradient-to-r from-blue-500 to-blue-600 rounded-lg p-4 text-white shadow-md">
                             <div class="flex justify-between items-center mb-2">
                                 <div class="font-bold whitespace-wrap">{{ data.label }}</div>
                                 <h4 class="text-2xl font-bold whitespace-wrap ml-2">{{ data.total|yen }}</h4>
                             </div>
+                            {% if data.split_carryover_total %}
+                                <div class="flex justify-end gap-3 text-xs text-blue-50 mb-2">
+                                    <span>先月分割分 {{ data.split_carryover_total|yen }}</span>
+                                    <span>今月分 {{ data.current_total|yen }}</span>
+                                </div>
+                            {% endif %}
                             <form method="post" action="{% url 'budget_app:credit_estimates' %}" class="reflect-card-form" onclick="event.stopPropagation()">
                                 {% csrf_token %}
                                 <input type="hidden" name="action" value="reflect_card">
-                                <input type="hidden" name="year_month" value="{% if '_bonus' in ym %}{{ ym|slice:':-6' }}{% else %}{{ ym }}{% endif %}">
-                                <input type="hidden" name="card_type" value="{{ card_type }}">
+                                <input type="hidden" name="year_month" value="{{ data.year_month }}">
+                                <input type="hidden" name="card_type" value="{{ data.card_key }}">
                                 <input type="hidden" name="total_amount" value="{{ data.total|stringformat:'d' }}">
                                 <input type="hidden" name="manual_total" value="{{ data.manual_total|stringformat:'d' }}">
                                 <input type="hidden" name="default_total" value="{{ data.default_total|stringformat:'d' }}">

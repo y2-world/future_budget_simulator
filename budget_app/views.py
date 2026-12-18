@@ -245,6 +245,9 @@ def _advance_year_month(year, month, offset):
     while month > 12:
         month -= 12
         year += 1
+    while month < 1:
+        month += 12
+        year -= 1
     return f"{year}-{month:02d}"
 
 
@@ -1582,10 +1585,43 @@ def _inject_default_entries_to_summary(summary, credit_defaults, override_map,
                     card_group['default_total'] += default_entry.amount
 
 
+# クレカ見積り一覧の表示期間の区切り日（この日〜翌月の前日までを1期間とする）
+CREDIT_ESTIMATE_PERIOD_START_DAY = 25
+
+
+def get_credit_estimate_period(target_date):
+    """
+    引き落とし日が属するクレカ見積りの表示期間（YYYY-MM）を返す。
+    期間は25日〜翌月24日で、開始月の名前で呼ぶ（例: 12/25〜1/24 → '2026-12'）。
+    """
+    if target_date.day >= CREDIT_ESTIMATE_PERIOD_START_DAY:
+        return f"{target_date.year}-{target_date.month:02d}"
+    return _advance_year_month(target_date.year, target_date.month, -1)
+
+
+def _get_card_group_payment_date(card_key, card_data, card_due_days):
+    """カードグループの引き落とし日（営業日調整後）を返す"""
+    billing_year, billing_month = parse_year_month(card_data['year_month'])
+
+    if card_data.get('is_bonus_section'):
+        for entry in card_data.get('entries', []):
+            if getattr(entry, 'due_date', None):
+                return entry.due_date
+
+    due_day = card_due_days.get(card_key)
+    if due_day:
+        last_day = calendar.monthrange(billing_year, billing_month)[1]
+        actual_due_day = min(due_day, last_day)
+        return adjust_to_next_business_day(date(billing_year, billing_month, actual_due_day))
+    return date(billing_year, billing_month, 1)
+
+
 def _sort_and_split_summary(summary, card_due_days, today):
-    """サマリーを日付順にソートし、今月・未来・過去に分割する"""
+    """
+    サマリーを引き落とし日の表示期間（25日〜翌月24日）ごとにまとめ直し、
+    今期間・未来・過去に分割する。
+    """
     from collections import OrderedDict
-    from datetime import timedelta
 
     # エントリーを利用日順にソート（新しい順）
     for year_month, month_group in summary.items():
@@ -1595,107 +1631,52 @@ def _sort_and_split_summary(summary, card_due_days, today):
                 else (x.due_date.toordinal() if (hasattr(x, 'due_date') and x.due_date) else 0)
             ))
 
-    # カードを支払日順にソート
-    for year_month, month_group in summary.items():
-        def get_card_sort_key(item):
-            card_key, card_data = item
-            due_day = card_due_days.get(card_key)
-            if due_day:
-                billing_year, billing_month = parse_year_month(year_month)
-                last_day = calendar.monthrange(billing_year, billing_month)[1]
-                actual_due_day = min(due_day, last_day)
-                payment_date = adjust_to_next_business_day(date(billing_year, billing_month, actual_due_day))
-            else:
-                billing_year, billing_month = parse_year_month(year_month)
-                payment_date = date(billing_year, billing_month, 1)
-            is_bonus = card_data.get('is_bonus_section', False)
-            return (payment_date, is_bonus)
+    # 引き落とし日の表示期間ごとに再グループ化
+    # （card_data['year_month'] は請求月のまま保持し、反映・アンカーに使う）
+    period_groups = {}
+    for billing_ym, month_group in summary.items():
+        for card_key, card_data in month_group.items():
+            if not card_data.get('entries'):
+                continue
+            payment_date = _get_card_group_payment_date(card_key, card_data, card_due_days)
+            card_data['card_key'] = card_key
+            # 合計の内訳: 先月利用分の分割2回目と、それ以外（今月分）
+            split_carryover_total = sum(
+                e.amount for e in card_data['entries']
+                if getattr(e, 'split_payment_part', None) == 2
+            )
+            card_data['split_carryover_total'] = split_carryover_total
+            card_data['current_total'] = card_data['total'] - split_carryover_total
+            card_data['payment_date'] = payment_date
+            period = get_credit_estimate_period(payment_date)
+            group = period_groups.setdefault(period, OrderedDict())
+            # 営業日調整で同じカードの別請求月が同一期間に入った場合はキーを分ける
+            group_key = card_key if card_key not in group else f"{card_key}__{card_data['year_month']}"
+            group[group_key] = card_data
 
-        summary[year_month] = OrderedDict(sorted(month_group.items(), key=get_card_sort_key))
+    # 期間内のカードを引き落とし日順にソート
+    for period, group in period_groups.items():
+        period_groups[period] = OrderedDict(sorted(
+            group.items(),
+            key=lambda item: (item[1]['payment_date'], item[1].get('is_bonus_section', False))
+        ))
 
-    # 空のカードグループと月グループを削除
-    for year_month in list(summary.keys()):
-        month_group = summary[year_month]
-        for card_type in [k for k, v in month_group.items() if len(v.get('entries', [])) == 0]:
-            del month_group[card_type]
-        if len(month_group) == 0:
-            del summary[year_month]
-
-    current_month_str = today.strftime('%Y-%m')
-    current_day = today.day
+    current_period = get_credit_estimate_period(today.date())
     current_month_summary = OrderedDict()
     future_summary = OrderedDict()
     past_summary = OrderedDict()
 
-    view_display_month = current_month_str
-    if current_day <= 5:
-        prev_month_date = (today.replace(day=1) - timedelta(days=1))
-        view_display_month = prev_month_date.strftime('%Y-%m')
-
-    for ym, cards in summary.items():
-        ym_date_part = ym.split('_')[0]
-        has_bonus_section = any(card_data.get('is_bonus_section', False) for card_data in cards.values())
-
-        if has_bonus_section:
-            first_entry = None
-            for card_data in cards.values():
-                if card_data.get('entries'):
-                    first_entry = card_data['entries'][0]
-                    break
-            if first_entry and hasattr(first_entry, 'due_date') and first_entry.due_date:
-                if first_entry.due_date < today.date():
-                    past_summary[ym] = cards
-                elif first_entry.due_date.strftime('%Y-%m') == current_month_str:
-                    current_month_summary[ym] = cards
-                else:
-                    future_summary[ym] = cards
-            else:
-                if ym_date_part == current_month_str:
-                    current_month_summary[ym] = cards
-                elif ym_date_part > current_month_str:
-                    future_summary[ym] = cards
-                else:
-                    past_summary[ym] = cards
-            continue
-
-        cards_with_5th_closing = set()
-        for item in get_cards_by_closing_day(5):
-            if item.key:
-                cards_with_5th_closing.add(item.key)
-                cards_with_5th_closing.add(f"{item.key}_bonus")
-
-        if current_day <= 5 and ym_date_part == view_display_month:
-            has_special_closing = any(card_type in cards_with_5th_closing for card_type in cards.keys())
-            if has_special_closing:
-                view_cards = OrderedDict()
-                other_cards = OrderedDict()
-                for card_type, card_data in cards.items():
-                    if card_type in cards_with_5th_closing:
-                        view_cards[card_type] = card_data
-                    else:
-                        other_cards[card_type] = card_data
-                if view_cards:
-                    if ym not in current_month_summary:
-                        current_month_summary[ym] = OrderedDict()
-                    current_month_summary[ym].update(view_cards)
-                if other_cards:
-                    if ym not in past_summary:
-                        past_summary[ym] = OrderedDict()
-                    past_summary[ym].update(other_cards)
-                continue
-
-        if ym_date_part == current_month_str:
-            current_month_summary[ym] = cards
-        elif ym_date_part > current_month_str:
-            future_summary[ym] = cards
+    for period in sorted(period_groups.keys()):
+        if period == current_period:
+            current_month_summary[period] = period_groups[period]
+        elif period > current_period:
+            future_summary[period] = period_groups[period]
         else:
-            past_summary[ym] = cards
+            past_summary[period] = period_groups[period]
 
-    past_summary = OrderedDict(sorted(past_summary.items(), key=lambda item: item[0].split('_')[0], reverse=True))
-    future_summary = OrderedDict(sorted(future_summary.items(), key=lambda item: item[0].split('_')[0]))
-    current_month_summary = OrderedDict(sorted(current_month_summary.items(), key=lambda item: item[0].split('_')[0]))
+    past_summary = OrderedDict(reversed(list(past_summary.items())))
 
-    return current_month_summary, future_summary, past_summary, current_month_str
+    return current_month_summary, future_summary, past_summary, current_period
 
 
 def credit_estimate_list(request):

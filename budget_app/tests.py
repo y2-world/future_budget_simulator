@@ -31,6 +31,7 @@ from .views import (
     _collect_default_candidates,
     _inject_default_entries_to_summary,
     _sort_and_split_summary,
+    get_credit_estimate_period,
 )
 from budget_app.utils.date_utils import parse_year_month
 
@@ -1133,15 +1134,19 @@ class CreditEstimateListFilterTests(TestCase):
             billing_month='2026-04', card_type='view_card', is_bonus_payment=False,
         )
 
-        current_summary, future_summary, _, _ = self._run_pipeline(today_dt)
+        current_summary, future_summary, past_summary, _ = self._run_pipeline(today_dt)
+        all_sections = (current_summary, future_summary, past_summary)
 
         # VIEW 2026-02 分は billing_month=2026-04（手動入力あり・締め日前）→ 表示される
-        view_in_2026_04 = 'view_card' in future_summary.get('2026-04', {})
-        self.assertTrue(view_in_2026_04, '2026-04 の VIEW定期は手動入力があるので表示されるべき')
+        # 引き落とし 4/4(土)→4/6 は 3/25〜4/24 の期間（2026-03）で、today(3/2)の期間 2026-02 より未来
+        view_group = self._find_card_group(all_sections, '2026-04', 'view_card')
+        self.assertIsNotNone(view_group, '2026-04 の VIEW定期は手動入力があるので表示されるべき')
+        self.assertIn('2026-03', future_summary)
+        self.assertIs(future_summary['2026-03'].get('view_card'), view_group)
 
         # 楽天 2026-02 分は billing_month=2026-03（手動入力なし・過去利用月）→ 表示されない
-        rakuten_in_2026_03 = 'rakuten_card' in current_summary.get('2026-03', {})
-        self.assertFalse(rakuten_in_2026_03, '2026-03 の楽天定期は手動入力がないため表示されないべき')
+        rakuten_group = self._find_card_group(all_sections, '2026-03', 'rakuten_card')
+        self.assertIsNone(rakuten_group, '2026-03 の楽天定期は手動入力がないため表示されないべき')
 
     def test_bonus_payment_does_not_unlock_defaults(self):
         """ボーナス払いの billing_month は定期デフォルト表示のトリガーにならない
@@ -1162,8 +1167,8 @@ class CreditEstimateListFilterTests(TestCase):
         _, future_summary, _, _ = self._run_pipeline(today_dt)
 
         for key, cards in future_summary.items():
-            if '2026-08' in key:
-                for card_key, card_data in cards.items():
+            for card_key, card_data in cards.items():
+                if card_data['year_month'] == '2026-08':
                     if not card_data.get('is_bonus_section', False):
                         default_entries = [e for e in card_data['entries'] if getattr(e, 'is_default', False)]
                         self.assertEqual(len(default_entries), 0,
@@ -1183,18 +1188,112 @@ class CreditEstimateListFilterTests(TestCase):
 
         _, future_summary, _, _ = self._run_pipeline(today_dt)
 
-        has_2026_04 = any('2026-04' in key for key in future_summary.keys())
-        self.assertTrue(has_2026_04, '2026-04 は手動入力があるので表示されるべき')
+        card_data = self._find_card_group((future_summary,), '2026-04', 'rakuten_card')
+        self.assertIsNotNone(card_data, '2026-04 は手動入力があるので表示されるべき')
 
-        found_default = False
-        for key, cards in future_summary.items():
-            if '2026-04' in key:
-                for card_key, card_data in cards.items():
-                    if not card_data.get('is_bonus_section', False):
-                        for entry in card_data['entries']:
-                            if getattr(entry, 'is_default', False):
-                                found_default = True
+        found_default = any(getattr(entry, 'is_default', False) for entry in card_data['entries'])
         self.assertTrue(found_default, '2026-04 に楽天の定期デフォルトが表示されるべき')
+
+    def test_sections_grouped_by_payment_period_25th(self):
+        """セクションは引き落とし日の 25日〜翌月24日 単位でまとまり、開始月の名前になる
+
+        today=2026-01-26 → 今の期間は 2026-01（1/25〜2/24）
+        - VIEW billing 2026-03 → 3/4 引落 → 2026-02（2/25〜3/24）
+        - 楽天 billing 2026-02 → 2/27 引落 → 2026-02（2/25〜3/24）
+        - VIEW ボーナス払い 2/10 引落 → 2026-01（今の期間）
+        """
+        today_dt = dt_module.datetime(2026, 1, 26, 12, 0, 0, tzinfo=dt_module.timezone.utc)
+
+        CreditEstimate.objects.create(
+            description='VIEW手動', amount=5000, year_month='2026-01',
+            billing_month='2026-03', card_type='view_card', is_bonus_payment=False,
+        )
+        CreditEstimate.objects.create(
+            description='楽天手動', amount=3000, year_month='2026-01',
+            billing_month='2026-02', card_type='rakuten_card', is_bonus_payment=False,
+        )
+        CreditEstimate.objects.create(
+            description='ボーナス払い', amount=7000, year_month='2026-01',
+            due_date=date(2026, 2, 10), card_type='view_card', is_bonus_payment=True,
+        )
+
+        current_summary, future_summary, _, current_period = self._run_pipeline(today_dt)
+
+        self.assertEqual(current_period, '2026-01')
+        self.assertEqual(list(current_summary.keys()), ['2026-01'])
+        self.assertIn('view_card_bonus', current_summary['2026-01'])
+
+        feb_period = future_summary.get('2026-02', {})
+        self.assertEqual(feb_period['rakuten_card']['year_month'], '2026-02')
+        self.assertEqual(feb_period['view_card']['year_month'], '2026-03')
+        # 期間内は引き落とし日順（2/27 楽天 → 3/4 VIEW）
+        keys = list(feb_period.keys())
+        self.assertLess(keys.index('rakuten_card'), keys.index('view_card'))
+
+    def test_total_breakdown_split_carryover_and_current(self):
+        """合計の内訳: 分割2回目を「先月分割分」、それ以外を「今月分」として集計する"""
+        today_dt = dt_module.datetime(2026, 1, 26, 12, 0, 0, tzinfo=dt_module.timezone.utc)
+
+        CreditEstimate.objects.create(
+            description='分割2回目', amount=4000, year_month='2026-01',
+            billing_month='2026-03', card_type='view_card',
+            is_split_payment=True, split_payment_part=2, split_payment_group='g1',
+        )
+        CreditEstimate.objects.create(
+            description='分割1回目', amount=6000, year_month='2026-02',
+            billing_month='2026-03', card_type='view_card',
+            is_split_payment=True, split_payment_part=1, split_payment_group='g2',
+        )
+        CreditEstimate.objects.create(
+            description='通常', amount=1000, year_month='2026-02',
+            billing_month='2026-03', card_type='view_card',
+        )
+        CreditEstimate.objects.create(
+            description='分割なし', amount=3000, year_month='2026-01',
+            billing_month='2026-02', card_type='rakuten_card',
+        )
+
+        sections = self._run_pipeline(today_dt)[:3]
+
+        view_group = self._find_card_group(sections, '2026-03', 'view_card')
+        self.assertEqual(view_group['split_carryover_total'], 4000)
+        # 今月分 = 分割1回目 + 通常 + setUp の VIEW 定期項目（分割2回目以外すべて）
+        expected_current = sum(
+            e.amount for e in view_group['entries'] if getattr(e, 'split_payment_part', None) != 2
+        )
+        self.assertGreaterEqual(expected_current, 7000)
+        self.assertEqual(view_group['current_total'], expected_current)
+        self.assertEqual(view_group['split_carryover_total'] + view_group['current_total'], view_group['total'])
+
+        rakuten_group = self._find_card_group(sections, '2026-02', 'rakuten_card')
+        self.assertEqual(rakuten_group['split_carryover_total'], 0)
+        self.assertEqual(rakuten_group['current_total'], rakuten_group['total'])
+
+    @staticmethod
+    def _find_card_group(sections, billing_month, card_key):
+        """表示期間に関係なく、請求月とカードでカードグループを探す"""
+        for section in sections:
+            for cards in section.values():
+                for card_data in cards.values():
+                    if card_data['year_month'] == billing_month and card_data.get('card_key') == card_key:
+                        return card_data
+        return None
+
+
+class CreditEstimatePeriodTests(TestCase):
+    """get_credit_estimate_period: 25日〜翌月24日を開始月の名前で返す"""
+
+    def test_period_boundaries(self):
+        cases = [
+            (date(2026, 12, 24), '2026-11'),
+            (date(2026, 12, 25), '2026-12'),
+            (date(2027, 1, 24), '2026-12'),
+            (date(2027, 1, 25), '2027-01'),
+            (date(2026, 1, 1), '2025-12'),
+            (date(2026, 2, 28), '2026-02'),
+        ]
+        for d, expected in cases:
+            self.assertEqual(get_credit_estimate_period(d), expected, str(d))
 
 
 class DefaultEntryTests(TestCase):
