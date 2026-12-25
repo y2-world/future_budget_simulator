@@ -11,9 +11,14 @@
     <div class="mb-8">
         <div class="flex justify-between items-center mb-4">
             <h3 class="text-xl font-bold text-gray-800">デフォルト項目</h3>
-            <button onclick="openDefaultCreateModal()" class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600 transition text-sm">
-                新規追加
-            </button>
+            <div class="flex gap-2">
+                <a href="{% url 'budget_app:plan_item_bulk_edit' %}" class="bg-white border border-blue-500 text-blue-600 px-4 py-2 rounded-lg hover:bg-blue-50 transition text-sm whitespace-nowrap">
+                    月ごとの額を編集
+                </a>
+                <button onclick="openDefaultCreateModal()" class="bg-blue-500 text-white px-4 py-2 rounded-lg hover:bg-blue-600 transition text-sm whitespace-nowrap">
+                    新規追加
+                </button>
+            </div>
         </div>
 
         {% if not defaults %}
@@ -540,6 +545,24 @@
         </form>
     </div>
 
+    {% if db_backup_enabled %}
+    <!-- DBバックアップ（ローカル専用） -->
+    <div class="mt-8 pt-6 border-t">
+        <div class="flex justify-between items-center mb-3 gap-3">
+            <div>
+                <h3 class="text-xl font-bold text-gray-800">データベースのバックアップ</h3>
+                <p class="text-sm text-gray-600 mt-1">保存先を選んでバックアップファイル（pg_dump 形式）を保存します</p>
+            </div>
+            <form method="post" action="{% url 'budget_app:db_backup' %}" id="dbBackupForm">
+                {% csrf_token %}
+                <button type="submit" class="bg-gray-700 text-white px-4 py-2 rounded-lg hover:bg-gray-800 transition text-sm whitespace-nowrap disabled:opacity-50 disabled:cursor-wait">
+                    バックアップを作成
+                </button>
+            </form>
+        </div>
+    </div>
+    {% endif %}
+
 </div>
 
 <script>
@@ -786,6 +809,73 @@ document.addEventListener('DOMContentLoaded', function() {
         }
         document.querySelectorAll('.delete-form').forEach(form => {
             form.addEventListener('submit', e => { e.preventDefault(); handleFormSubmit(e.currentTarget, true); });
+        });
+    }
+
+    // DBバックアップ: 保存先を選んで保存する
+    const dbBackupForm = document.getElementById('dbBackupForm');
+    if (dbBackupForm) {
+        const notify = (msg, type) => (typeof window.showToast === 'function') ? window.showToast(msg, type) : alert(msg);
+        const pad = n => String(n).padStart(2, '0');
+
+        dbBackupForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const btn = dbBackupForm.querySelector('button[type="submit"]');
+            const d = new Date();
+            const suggestedName = `future_budget_simulator_${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.dump`;
+
+            // 保存ダイアログはクリック直後に開く必要があるため、ダンプ取得より先に開く（Chrome / Edge）
+            let fileHandle = null;
+            if (window.showSaveFilePicker) {
+                try {
+                    fileHandle = await window.showSaveFilePicker({
+                        suggestedName,
+                        types: [{ description: 'PostgreSQL バックアップ', accept: { 'application/octet-stream': ['.dump'] } }],
+                    });
+                } catch (err) {
+                    if (err.name === 'AbortError') return;  // キャンセル
+                    console.warn('showSaveFilePicker が使えないため通常のダウンロードにします', err);
+                }
+            }
+
+            btn.disabled = true;
+            btn.textContent = 'バックアップ中...';
+            try {
+                const response = await fetch(dbBackupForm.action, {
+                    method: 'POST',
+                    body: new FormData(dbBackupForm),
+                    credentials: 'same-origin',
+                });
+                if (!response.ok) {
+                    let message = `バックアップに失敗しました。（HTTP ${response.status}）`;
+                    try { message = (await response.json()).message || message; } catch (_) {}
+                    throw new Error(message);
+                }
+                const blob = await response.blob();
+
+                if (fileHandle) {
+                    const writable = await fileHandle.createWritable();
+                    await writable.write(blob);
+                    await writable.close();
+                    notify(`バックアップを保存しました: ${fileHandle.name}`, 'success');
+                } else {
+                    // 保存ダイアログ非対応ブラウザ: 通常のダウンロード（保存先はブラウザの設定に従う）
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = response.headers.get('X-Backup-Filename') || suggestedName;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(url);
+                    notify('バックアップをダウンロードしました', 'success');
+                }
+            } catch (err) {
+                notify(err.message || 'バックアップに失敗しました。', 'error');
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'バックアップを作成';
+            }
         });
     }
 

@@ -1,0 +1,177 @@
+{% extends 'budget_app/base.html' %}
+{% load humanize budget_filters %}
+
+{% block title %}月ごとの額をまとめて編集 | 家計シミュレーター{% endblock %}
+
+{% block content %}
+<div class="bg-white rounded-lg shadow-md p-6 md:p-8 max-w-3xl mx-auto">
+    <div class="mb-4 md:mb-6 flex justify-between items-center gap-3">
+        <h2 class="text-2xl md:text-3xl font-bold">月ごとの額をまとめて編集</h2>
+        <a href="{% url 'budget_app:config' %}" class="text-sm text-blue-600 hover:text-blue-800 whitespace-nowrap">設定に戻る</a>
+    </div>
+
+    <!-- 項目の選択 -->
+    <form method="get" id="itemSelectForm" class="mb-6">
+        <label for="itemSelect" class="block text-sm font-semibold text-gray-700 mb-1">項目</label>
+        <select id="itemSelect" name="key" class="w-full md:w-80 p-2 border rounded">
+            <option value="">選択してください</option>
+            {% for item in items %}
+                <option value="{{ item.key }}" {% if selected and item.key == selected.key %}selected{% endif %}>{{ item.title }}</option>
+            {% endfor %}
+        </select>
+        <noscript><button type="submit" class="ml-2 bg-blue-500 text-white px-3 py-2 rounded">表示</button></noscript>
+    </form>
+
+    {% if selected %}
+        {% if rows %}
+            <!-- 範囲一括入力（画面上の入力欄を埋めるだけ。確定は保存ボタン） -->
+            <div class="bg-gray-50 border rounded-lg p-4 mb-6">
+                <p class="text-sm font-semibold text-gray-700 mb-2">範囲にまとめて入力</p>
+                <div class="flex flex-wrap items-end gap-2">
+                    <div>
+                        <label for="rangeStart" class="block text-xs text-gray-600 mb-1">開始月</label>
+                        <select id="rangeStart" class="p-2 border rounded">
+                            {% for row in rows %}<option value="{{ row.year_month }}">{{ row.year_month|format_year_month }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <span class="pb-2 text-gray-500">〜</span>
+                    <div>
+                        <label for="rangeEnd" class="block text-xs text-gray-600 mb-1">終了月</label>
+                        <select id="rangeEnd" class="p-2 border rounded">
+                            {% for row in rows %}<option value="{{ row.year_month }}" {% if forloop.last %}selected{% endif %}>{{ row.year_month|format_year_month }}</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div>
+                        <label for="rangeAmount" class="block text-xs text-gray-600 mb-1">金額（円）</label>
+                        <input type="number" id="rangeAmount" step="1" inputmode="numeric" class="w-32 p-2 border rounded" placeholder="{{ selected.amount|stringformat:'d' }}">
+                    </div>
+                    <button type="button" id="rangeApply" class="bg-gray-700 text-white px-4 py-2 rounded-lg hover:bg-gray-800 transition text-sm">入力欄に反映</button>
+                </div>
+                <p class="text-xs text-gray-500 mt-2">デフォルト額: {{ selected.amount|yen }}。入力欄に反映しただけでは保存されません。</p>
+                <p id="rangeError" class="text-xs text-red-600 mt-1 hidden" role="alert"></p>
+            </div>
+
+            <!-- 月ごとの一覧 -->
+            <form method="post" id="bulkEditForm">
+                {% csrf_token %}
+                <input type="hidden" name="key" value="{{ selected.key }}">
+                <table class="min-w-full text-sm mb-4">
+                    <thead>
+                        <tr class="bg-gray-100 text-gray-600 text-xs">
+                            <th class="px-3 py-2 text-left">年月</th>
+                            <th class="px-3 py-2 text-right">現在の額</th>
+                            <th class="px-3 py-2 text-right">新しい額（円）</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for row in rows %}
+                        <tr class="border-b" data-row data-year-month="{{ row.year_month }}">
+                            <td class="px-3 py-2"><label for="amount_{{ row.year_month }}">{{ row.year_month|format_year_month }}</label></td>
+                            <td class="px-3 py-2 text-right text-gray-600">{{ row.amount|yen }}</td>
+                            <td class="px-3 py-2 text-right">
+                                <input type="hidden" name="orig_{{ row.year_month }}" value="{{ row.amount|stringformat:'d' }}">
+                                <input type="number" step="1" inputmode="numeric" required
+                                       id="amount_{{ row.year_month }}" name="amount_{{ row.year_month }}"
+                                       value="{{ row.amount|stringformat:'d' }}" data-original="{{ row.amount|stringformat:'d' }}"
+                                       class="amount-input w-36 p-2 border rounded text-right">
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                <div class="flex justify-end items-center gap-3">
+                    <span id="changedCount" class="text-sm text-gray-600" aria-live="polite">変更: 0件</span>
+                    <button type="submit" id="bulkSaveButton" class="bg-gradient-to-r from-blue-500 to-blue-600 text-white px-4 py-2 rounded-lg hover:from-blue-600 hover:to-blue-700 font-medium shadow-md transition text-sm disabled:opacity-50 disabled:cursor-not-allowed" disabled>
+                        保存
+                    </button>
+                </div>
+            </form>
+        {% else %}
+            <p class="text-gray-600">{{ current_year_month|format_year_month }}以降の月次計画はまだ作成されていません。</p>
+        {% endif %}
+    {% else %}
+        <p class="text-gray-600">項目を選ぶと、{{ current_year_month|format_year_month }}以降の作成済みの月次計画の額が表示されます。</p>
+    {% endif %}
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+    const inputs = Array.from(document.querySelectorAll('.amount-input'));
+    const changedCount = document.getElementById('changedCount');
+    const saveButton = document.getElementById('bulkSaveButton');
+    const form = document.getElementById('bulkEditForm');
+    let submitting = false;
+
+    const countChanges = () => inputs.filter(i => i.value.trim() !== i.dataset.original).length;
+
+    const refresh = () => {
+        inputs.forEach(i => {
+            const changed = i.value.trim() !== i.dataset.original;
+            i.closest('tr').classList.toggle('bg-yellow-50', changed);
+            i.classList.toggle('border-yellow-500', changed);
+        });
+        const n = countChanges();
+        if (changedCount) changedCount.textContent = `変更: ${n}件`;
+        if (saveButton) saveButton.disabled = n === 0;
+    };
+    inputs.forEach(i => i.addEventListener('input', refresh));
+
+    // 項目の切り替え（未保存の変更があれば確認）
+    const itemSelect = document.getElementById('itemSelect');
+    const initialKey = itemSelect.value;
+    itemSelect.addEventListener('change', () => {
+        if (countChanges() > 0 && !confirm('保存していない変更があります。破棄して項目を切り替えますか？')) {
+            itemSelect.value = initialKey;
+            return;
+        }
+        submitting = true;  // 確認済みなので離脱警告は出さない
+        document.getElementById('itemSelectForm').submit();
+    });
+
+    // 範囲にまとめて入力
+    const rangeApply = document.getElementById('rangeApply');
+    if (rangeApply) {
+        const rangeError = document.getElementById('rangeError');
+        const showError = (msg) => {
+            rangeError.textContent = msg;
+            rangeError.classList.toggle('hidden', !msg);
+        };
+        rangeApply.addEventListener('click', () => {
+            const start = document.getElementById('rangeStart').value;
+            const end = document.getElementById('rangeEnd').value;
+            const amount = document.getElementById('rangeAmount').value.trim();
+            if (!/^-?\d+$/.test(amount)) { showError('金額を整数で入力してください。'); return; }
+            if (start > end) { showError('開始月は終了月以前にしてください。'); return; }
+            showError('');
+            inputs.forEach(i => {
+                const ym = i.closest('tr').dataset.yearMonth;
+                if (ym >= start && ym <= end) i.value = amount;
+            });
+            refresh();
+        });
+    }
+
+    if (form) {
+        form.addEventListener('submit', () => {
+            submitting = true;
+            saveButton.disabled = true;
+            saveButton.textContent = '保存中...';
+        });
+        window.addEventListener('beforeunload', (e) => {
+            if (!submitting && countChanges() > 0) { e.preventDefault(); e.returnValue = ''; }
+        });
+    }
+
+    // Djangoメッセージをトーストとして表示
+    {% for message in messages %}
+        if (typeof window.showToast === 'function') {
+            window.showToast("{{ message|escapejs }}", "{% if message.tags == 'success' %}success{% elif message.tags == 'error' %}error{% else %}info{% endif %}");
+        } else {
+            alert("{{ message|escapejs }}");
+        }
+    {% endfor %}
+
+    refresh();
+});
+</script>
+{% endblock %}

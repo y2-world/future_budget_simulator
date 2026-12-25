@@ -1564,3 +1564,218 @@ class SplitPaymentEditTests(TestCase):
         content = response.content.decode()
         self.assertIn('data-amount="10050"', content)
         self.assertNotIn('data-amount="5050"', content)
+
+
+class DbBackupTests(TestCase):
+    """設定画面のDBバックアップ（ローカル専用・ダウンロード方式）"""
+
+    PG_SETTINGS = {
+        'ENGINE': 'django.db.backends.postgresql', 'NAME': 'budget_simulator',
+        'USER': 'postgres', 'PASSWORD': 'secret', 'HOST': 'db', 'PORT': 5432,
+    }
+
+    @staticmethod
+    def _fake_pg_dump(returncode=0, stderr='', write=b'PGDMP'):
+        import subprocess
+
+        def run(cmd, **kwargs):
+            out = next(a.split('=', 1)[1] for a in cmd if a.startswith('--file='))
+            with open(out, 'wb') as f:
+                f.write(write)
+            return subprocess.CompletedProcess(cmd, returncode, '', stderr)
+        return run
+
+    def test_create_backup_passes_password_via_env(self):
+        from .db_backup import create_db_backup
+        with patch('budget_app.db_backup.subprocess.run', side_effect=self._fake_pg_dump()) as run:
+            path = create_db_backup(self.PG_SETTINGS)
+        self.addCleanup(path.unlink, missing_ok=True)
+
+        self.assertEqual(path.read_bytes(), b'PGDMP')
+        cmd = run.call_args.args[0]
+        self.assertEqual(cmd[0], 'pg_dump')
+        self.assertIn('--format=custom', cmd)
+        self.assertIn('--host=db', cmd)
+        self.assertNotIn('secret', ' '.join(cmd))
+        self.assertEqual(run.call_args.kwargs['env']['PGPASSWORD'], 'secret')
+
+    def test_create_backup_failure_removes_temp_file(self):
+        from pathlib import Path
+        from .db_backup import create_db_backup, DbBackupError
+        created = []
+        fake = self._fake_pg_dump(returncode=1, stderr='pg_dump: error: server version mismatch')
+
+        def run(cmd, **kwargs):
+            created.append(next(a.split('=', 1)[1] for a in cmd if a.startswith('--file=')))
+            return fake(cmd, **kwargs)
+
+        with patch('budget_app.db_backup.subprocess.run', side_effect=run):
+            with self.assertRaisesMessage(DbBackupError, 'server version mismatch'):
+                create_db_backup(self.PG_SETTINGS)
+        self.assertFalse(Path(created[0]).exists())
+
+    def test_create_backup_rejects_non_postgresql(self):
+        from .db_backup import create_db_backup, DbBackupError
+        with self.assertRaises(DbBackupError):
+            create_db_backup({'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'})
+
+    def test_make_backup_filename(self):
+        from .db_backup import make_backup_filename
+        now = dt_module.datetime(2026, 12, 24, 3, 4, 5, tzinfo=dt_module.timezone.utc)
+        self.assertEqual(make_backup_filename(now), 'future_budget_simulator_20261224_120405.dump')
+
+    def test_view_returns_404_when_disabled(self):
+        with override_settings(DB_BACKUP_ENABLED=False), \
+                patch('budget_app.views.create_db_backup') as create:
+            response = Client().post(reverse('budget_app:db_backup'))
+        self.assertEqual(response.status_code, 404)
+        create.assert_not_called()
+
+    def test_view_rejects_get(self):
+        with override_settings(DB_BACKUP_ENABLED=True):
+            response = Client().get(reverse('budget_app:db_backup'))
+        self.assertEqual(response.status_code, 405)
+
+    def test_view_requires_csrf_token(self):
+        with override_settings(DB_BACKUP_ENABLED=True), \
+                patch('budget_app.views.create_db_backup') as create:
+            response = Client(enforce_csrf_checks=True).post(reverse('budget_app:db_backup'))
+        self.assertEqual(response.status_code, 403)
+        create.assert_not_called()
+
+    def test_view_downloads_file_and_leaves_nothing_on_server(self):
+        import tempfile
+        from pathlib import Path
+        fd, name = tempfile.mkstemp(suffix='.dump')
+        with open(fd, 'wb') as f:
+            f.write(b'PGDMP-data')
+        tmp = Path(name)
+        self.addCleanup(tmp.unlink, missing_ok=True)
+
+        with override_settings(DB_BACKUP_ENABLED=True), \
+                patch('budget_app.views.create_db_backup', return_value=tmp):
+            response = Client().post(reverse('budget_app:db_backup'))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(b''.join(response.streaming_content), b'PGDMP-data')
+        response.close()
+        self.assertIn('attachment', response['Content-Disposition'])
+        self.assertRegex(response['X-Backup-Filename'], r'^future_budget_simulator_\d{8}_\d{6}\.dump$')
+        self.assertFalse(tmp.exists(), 'サーバーに一時ファイルが残らないこと')
+
+    def test_view_failure_returns_json_error(self):
+        from .db_backup import DbBackupError
+        with override_settings(DB_BACKUP_ENABLED=True), \
+                patch('budget_app.views.create_db_backup', side_effect=DbBackupError('pg_dump が見つかりません。')):
+            response = Client().post(reverse('budget_app:db_backup'))
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('pg_dump が見つかりません', response.json()['message'])
+
+    def test_config_page_shows_button_only_when_enabled(self):
+        url = reverse('budget_app:config')
+        with override_settings(DB_BACKUP_ENABLED=False):
+            self.assertNotContains(Client().get(url), 'id="dbBackupForm"')
+        with override_settings(DB_BACKUP_ENABLED=True):
+            self.assertContains(Client().get(url), 'id="dbBackupForm"')
+
+
+class PlanItemBulkEditTests(TestCase):
+    """項目ごとに月ごとの額をまとめて編集する画面"""
+
+    TODAY = date(2027, 2, 15)
+
+    def setUp(self):
+        item = MonthlyPlanDefault(title='楽天カード', is_active=True, amount=5070, withdrawal_day=27, order=1)
+        item.save()
+        self.item = MonthlyPlanDefault.objects.get(pk=item.pk)
+        self.key = self.item.key
+        for ym, amount in [('2027-01', 19077), ('2027-02', 12604), ('2027-03', 12604), ('2027-04', 12604)]:
+            MonthlyPlan.objects.create(year_month=ym, items={self.key: amount, 'other': 1})
+        self.url = reverse('budget_app:plan_item_bulk_edit')
+        patcher = patch('budget_app.views.timezone.localdate', return_value=self.TODAY)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _amount(self, ym):
+        return MonthlyPlan.objects.get(year_month=ym).items.get(self.key)
+
+    def _post(self, amounts, origs=None, client=None, key=None):
+        data = {'key': key or self.key}
+        for ym, value in amounts.items():
+            data[f'amount_{ym}'] = value
+            data[f'orig_{ym}'] = (origs or {}).get(ym, self._amount(ym) if MonthlyPlan.objects.filter(year_month=ym).exists() else 0)
+        return (client or Client()).post(self.url, data)
+
+    # 正常系
+    def test_get_lists_current_and_future_months_only(self):
+        response = Client().get(self.url, {'key': self.key})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual([r['year_month'] for r in response.context['rows']], ['2027-02', '2027-03', '2027-04'])
+
+    def test_post_updates_only_changed_months_and_key(self):
+        response = self._post({'2027-02': '12604', '2027-03': '8000', '2027-04': '5070'})
+        self.assertRedirects(response, f'{self.url}?key={self.key}', fetch_redirect_response=False)
+        self.assertEqual(self._amount('2027-02'), 12604)
+        self.assertEqual(self._amount('2027-03'), 8000)
+        self.assertEqual(self._amount('2027-04'), 5070)
+        self.assertEqual(MonthlyPlan.objects.get(year_month='2027-04').items['other'], 1)
+        self.assertEqual(self._amount('2027-01'), 19077)
+
+    def test_post_without_changes_reports_no_change(self):
+        from django.contrib.messages import get_messages
+        response = self._post({'2027-03': '12604'})
+        msgs = [str(m) for m in get_messages(response.wsgi_request)]
+        self.assertIn('変更はありませんでした。', msgs)
+
+    # 異常系
+    def test_non_integer_amount_is_rejected_and_nothing_saved(self):
+        self._post({'2027-03': '8000', '2027-04': 'abc'})
+        self.assertEqual(self._amount('2027-03'), 12604)
+        self.assertEqual(self._amount('2027-04'), 12604)
+
+    def test_unknown_key_is_rejected(self):
+        response = Client().get(self.url, {'key': 'item_999999'})
+        self.assertRedirects(response, self.url, fetch_redirect_response=False)
+
+    def test_conflict_when_changed_after_page_load_saves_nothing(self):
+        # 画面表示時は 12604 だったが、その後 2027-04 が別操作で 9999 に変わった
+        plan = MonthlyPlan.objects.get(year_month='2027-04')
+        plan.items[self.key] = 9999
+        plan.save()
+        self._post({'2027-03': '5070', '2027-04': '5070'}, origs={'2027-03': 12604, '2027-04': 12604})
+        self.assertEqual(self._amount('2027-03'), 12604)
+        self.assertEqual(self._amount('2027-04'), 9999)
+
+    # 境界値
+    def test_amount_limit_and_zero_negative(self):
+        self._post({'2027-03': '1000000000'})
+        self.assertEqual(self._amount('2027-03'), 12604)
+        self._post({'2027-03': '999999999', '2027-04': '0'})
+        self.assertEqual(self._amount('2027-03'), 999999999)
+        self.assertEqual(self._amount('2027-04'), 0)
+        self._post({'2027-04': '-500'})
+        self.assertEqual(self._amount('2027-04'), -500)
+
+    def test_current_month_is_editable_but_previous_month_is_not(self):
+        self._post({'2027-02': '100'})
+        self.assertEqual(self._amount('2027-02'), 100)
+        self._post({'2027-01': '100', '2027-03': '200'}, origs={'2027-01': 19077, '2027-03': 12604})
+        self.assertEqual(self._amount('2027-01'), 19077)
+        self.assertEqual(self._amount('2027-03'), 12604)
+
+    def test_uncreated_month_is_not_created(self):
+        self._post({'2027-05': '100'}, origs={'2027-05': 0})
+        self.assertFalse(MonthlyPlan.objects.filter(year_month='2027-05').exists())
+
+    # セキュリティ
+    def test_csrf_token_required(self):
+        response = self._post({'2027-03': '8000'}, client=Client(enforce_csrf_checks=True))
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(self._amount('2027-03'), 12604)
+
+    def test_item_title_is_escaped(self):
+        self.item.title = '<script>alert(1)</script>'
+        self.item.save()
+        response = Client().get(self.url, {'key': self.key})
+        self.assertNotContains(response, '<script>alert(1)</script>')
+        self.assertContains(response, '&lt;script&gt;alert(1)&lt;/script&gt;')

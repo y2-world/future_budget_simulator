@@ -165,6 +165,9 @@ BASIC_AUTH_ENABLED = os.environ.get('BASIC_AUTH_ENABLED', 'False') == 'True'
 BASIC_AUTH_USERNAME = os.environ.get('BASIC_AUTH_USERNAME', 'admin')
 BASIC_AUTH_PASSWORD = os.environ.get('BASIC_AUTH_PASSWORD', 'password')
 
+# DBバックアップボタン（ローカル専用。docker-compose でのみ True にする。本番では未設定のまま）
+DB_BACKUP_ENABLED = os.environ.get('DB_BACKUP_ENABLED', 'False') == 'True'
+
 # セキュリティ設定（本番環境用）
 if not DEBUG:
     # HTTPS設定

@@ -1,7 +1,10 @@
 from django import forms
 from django.shortcuts import render, redirect, get_object_or_404
 from django.contrib import messages
-from django.http import JsonResponse, HttpResponseRedirect
+from django.conf import settings
+from django.http import JsonResponse, HttpResponseRedirect, Http404, FileResponse
+from django.views.decorators.http import require_POST
+from .db_backup import create_db_backup, make_backup_filename, DbBackupError
 from django.db import models as django_models
 from django.db.models import Sum
 from django.utils import timezone
@@ -134,6 +137,7 @@ def config_view(request):
     default_form = MonthlyPlanDefaultForm()
 
     context = {
+        'db_backup_enabled': getattr(settings, 'DB_BACKUP_ENABLED', False),
         'form': form,
         'defaults': defaults,
         'defaults_with_amount': defaults_with_amount,
@@ -142,6 +146,131 @@ def config_view(request):
     }
 
     return render(request, 'budget_app/config.html', context)
+
+
+PLAN_ITEM_AMOUNT_LIMIT = 1_000_000_000
+
+
+def plan_item_bulk_edit(request):
+    """
+    項目ごとに、今月以降の作成済み月次計画の額をまとめて編集する。
+    POST: key, orig_<YYYY-MM>（画面表示時の額）, amount_<YYYY-MM>（新しい額）
+    """
+    from django.db import transaction
+
+    current_year_month = timezone.localdate().strftime('%Y-%m')
+    items = [d for d in get_active_defaults_ordered() if d.key]
+    items_by_key = {d.key: d for d in items}
+
+    key = request.POST.get('key') if request.method == 'POST' else request.GET.get('key')
+    selected = items_by_key.get(key) if key else None
+    if key and not selected:
+        messages.error(request, '指定された項目が見つかりません。')
+        return redirect('budget_app:plan_item_bulk_edit')
+
+    if request.method == 'POST':
+        if not selected:
+            messages.error(request, '項目を選択してください。')
+            return redirect('budget_app:plan_item_bulk_edit')
+
+        # 入力値の検証（対象は今月以降の作成済みの月だけ）
+        allowed_months = set(
+            MonthlyPlan.objects.filter(year_month__gte=current_year_month).values_list('year_month', flat=True)
+        )
+        changes = {}
+        errors = []
+        for name, raw in request.POST.items():
+            if not name.startswith('amount_'):
+                continue
+            ym = name[len('amount_'):]
+            if ym not in allowed_months:
+                errors.append(f'{ym} は変更できない月です。')
+                continue
+            try:
+                new_amount = int(raw.strip().replace(',', ''))
+                orig_amount = int(request.POST.get(f'orig_{ym}', ''))
+            except ValueError:
+                errors.append(f'{ym} の金額は整数で入力してください。')
+                continue
+            if abs(new_amount) >= PLAN_ITEM_AMOUNT_LIMIT:
+                errors.append(f'{ym} の金額が大きすぎます。')
+                continue
+            if new_amount != orig_amount:
+                changes[ym] = (orig_amount, new_amount)
+
+        if errors:
+            messages.error(request, ' '.join(errors[:5]))
+            return redirect(f"{reverse('budget_app:plan_item_bulk_edit')}?key={selected.key}")
+
+        if not changes:
+            messages.info(request, '変更はありませんでした。')
+            return redirect(f"{reverse('budget_app:plan_item_bulk_edit')}?key={selected.key}")
+
+        conflicts = []
+        with transaction.atomic():
+            plans = list(MonthlyPlan.objects.select_for_update().filter(year_month__in=changes.keys()))
+            for plan in plans:
+                orig_amount, _ = changes[plan.year_month]
+                if (plan.get_item(selected.key) or 0) != orig_amount:
+                    conflicts.append(plan.year_month)
+            if conflicts:
+                # 画面を開いた後に別の操作で変わった月がある場合は、何も保存しない
+                transaction.set_rollback(True)
+            else:
+                for plan in plans:
+                    plan.set_item(selected.key, changes[plan.year_month][1])
+                    plan.save(update_fields=['items', 'updated_at'])
+
+        if conflicts:
+            messages.error(
+                request,
+                f'{", ".join(sorted(conflicts))} の額が画面を開いた後に変更されていたため、保存を中止しました。もう一度確認してください。'
+            )
+        else:
+            months = sorted(changes.keys())
+            span = months[0] if len(months) == 1 else f'{months[0]}〜{months[-1]}'
+            messages.success(request, f'{selected.title}: {len(months)}か月分を更新しました（{span}）')
+        return redirect(f"{reverse('budget_app:plan_item_bulk_edit')}?key={selected.key}")
+
+    rows = []
+    if selected:
+        for plan in MonthlyPlan.objects.filter(year_month__gte=current_year_month).order_by('year_month'):
+            rows.append({'year_month': plan.year_month, 'amount': plan.get_item(selected.key) or 0})
+
+    return render(request, 'budget_app/plan_item_bulk_edit.html', {
+        'items': items,
+        'selected': selected,
+        'rows': rows,
+        'current_year_month': current_year_month,
+    })
+
+
+@require_POST
+def db_backup(request):
+    """
+    DBバックアップをダウンロードさせる（ローカル専用。DB_BACKUP_ENABLED が False なら 404）。
+    サーバーには残さず、保存先はブラウザ側で選ぶ。失敗時は JSON でエラーを返す。
+    """
+    if not getattr(settings, 'DB_BACKUP_ENABLED', False):
+        raise Http404
+
+    try:
+        tmp_path = create_db_backup()
+    except DbBackupError as e:
+        logger.error('DBバックアップ失敗: %s', e)
+        return JsonResponse({'status': 'error', 'message': f'バックアップに失敗しました。{e}'}, status=500)
+    except Exception:
+        logger.exception('DBバックアップで予期しないエラー')
+        return JsonResponse({'status': 'error', 'message': 'バックアップに失敗しました。ログを確認してください。'}, status=500)
+
+    # 開いたまま削除しても読み出しは続けられる（POSIX）ので、サーバーにファイルは残らない
+    backup_file = open(tmp_path, 'rb')
+    tmp_path.unlink(missing_ok=True)
+    filename = make_backup_filename()
+    response = FileResponse(backup_file, as_attachment=True, filename=filename,
+                            content_type='application/octet-stream')
+    response['X-Backup-Filename'] = filename
+    return response
 
 
 def update_initial_balance(request):

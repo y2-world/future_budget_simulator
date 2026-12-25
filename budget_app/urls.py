@@ -10,10 +10,12 @@ urlpatterns = [
     # シミュレーション設定
     path('config/', views.config_view, name='config'),
     path('update-initial-balance/', views.update_initial_balance, name='update_initial_balance'),
+    path('db-backup/', views.db_backup, name='db_backup'),
 
     # 月次計画
     path('plans/', views.plan_list, name='plan_list'),
     path('plans/create/', views.plan_create, name='plan_create'),
+    path('plans/bulk-edit/', views.plan_item_bulk_edit, name='plan_item_bulk_edit'),
     path('plans/<int:pk>/data/', views.plan_data, name='plan_data'),
     path('plans/<int:pk>/edit/', views.plan_edit, name='plan_edit'),
     path('plans/<int:pk>/delete/', views.plan_delete, name='plan_delete'),

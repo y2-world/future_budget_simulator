@@ -29,6 +29,8 @@ services:
       - .env
     environment:
       - DATABASE_URL=postgresql://postgres:postgres@db:5432/budget_simulator
+      # 設定画面のDBバックアップボタンを有効化（ローカル専用。本番には設定しない）
+      - DB_BACKUP_ENABLED=True
     depends_on:
       db:
         condition: service_healthy

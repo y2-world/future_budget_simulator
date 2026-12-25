@@ -64,3 +64,6 @@ node_modules/
 # Other
 heroku_data_clean.json
 datadump.json
+
+# DBバックアップ（イメージに含めない）
+*.dump
