@@ -2443,16 +2443,16 @@ def credit_estimate_edit(request, pk):
     is_ajax = request.headers.get('x-requested-with') == 'XMLHttpRequest'
 
     if request.method == 'POST':
-        # 分割払いの場合、カード種別の変更をチェック
+        # 分割払いの場合、カード種別は分割払い対応カード同士でのみ変更できる
+        # （対応カードは締め日・引き落とし日が同じため、変更しても1回目・2回目の請求月はずれない）
         if estimate.split_payment_group and estimate.split_payment_part is not None:
             new_card_type = request.POST.get('card_type')
-            if new_card_type and new_card_type != estimate.card_type:
+            if (new_card_type and new_card_type != estimate.card_type
+                    and new_card_type not in CreditEstimate.SPLIT_PAYMENT_ALLOWED_CARD_TYPES):
+                error_message = '分割払いのため、分割払いに対応したカード以外には変更できません。'
                 if is_ajax:
-                    return JsonResponse({
-                        'status': 'error',
-                        'message': '分割払いのため、カード種別は変更できません。'
-                    }, status=400)
-                messages.error(request, '分割払いのため、カード種別は変更できません。')
+                    return JsonResponse({'status': 'error', 'message': error_message}, status=400)
+                messages.error(request, error_message)
                 referer = request.META.get('HTTP_REFERER', '')
                 if 'past-transactions' in referer:
                     return redirect('budget_app:past_transactions')

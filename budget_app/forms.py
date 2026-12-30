@@ -856,6 +856,7 @@ class CreditEstimateForm(forms.ModelForm):
 
                     if first_payment:
                         first_payment.year_month = instance.year_month  # 利用月・利用日は2回目と同じ
+                        first_payment.card_type = instance.card_type
                         first_payment.description = instance.description
                         first_payment.amount = first_payment_amount
                         first_payment.purchase_date = instance.purchase_date
@@ -872,39 +873,13 @@ class CreditEstimateForm(forms.ModelForm):
                         split_payment_group=instance.split_payment_group
                     ).order_by('split_payment_part')
 
-                    # 全エントリーの金額を合計
-                    total_amount = sum(payment.amount for payment in all_payments)
-
-                    # 1回目のエントリーを取得（元の月）
-                    first_payment = all_payments.filter(split_payment_part=1).first()
-
-                    if first_payment:
-                        if first_payment.pk == instance.pk:
-                            # 編集中のエントリーが1回目の場合
-                            instance.amount = total_amount
-                            # 2回目を削除
-                            all_payments.exclude(pk=instance.pk).delete()
-                        else:
-                            # 編集中のエントリーが2回目の場合
-                            # 1回目に合計金額を設定
-                            first_payment.amount = total_amount
-                            first_payment.split_payment_part = None
-                            first_payment.split_payment_group = None
-                            first_payment.is_split_payment = False
-                            # billing_monthを再計算（分割なしの場合）
-                            if not first_payment.is_bonus_payment:
-                                first_payment.billing_month = calculate_billing_month(first_payment.year_month, first_payment.card_type, split_part=None)
-                            first_payment.save()
-                            # 現在のエントリー（2回目）を削除するため、commitをFalseに
-                            if commit:
-                                instance.delete()
-                            return first_payment
-                    else:
-                        # 1回目が見つからない場合は現在のエントリーに合計
-                        other_payments = all_payments.exclude(pk=instance.pk)
-                        total_other_amount = sum(payment.amount for payment in other_payments)
-                        instance.amount += total_other_amount
-                        other_payments.delete()
+                    # 編集中のエントリー（1回目・2回目どちらでも）を残し、他の回は削除する。
+                    # フォームから送信された金額は合計金額なので、instance.amount はそのまま使う。
+                    # ボーナス払いへの変更など、フォームの入力内容は編集中のエントリーに
+                    # 反映済みなので、それを残す必要がある。
+                    # （呼び出し側は commit=False で受け取って保存するため、ここで
+                    #   編集中のエントリーを削除したり別エントリーを返したりしない）
+                    all_payments.exclude(pk=instance.pk).delete()
 
                 # 分割払い情報をクリア
                 instance.split_payment_part = None

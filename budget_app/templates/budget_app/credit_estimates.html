@@ -156,7 +156,7 @@
                     <svg class="inline w-4 h-4 mr-1" fill="currentColor" viewBox="0 0 20 20">
                         <path fill-rule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clip-rule="evenodd"/>
                     </svg>
-                    分割払いのため、カード種別は変更できません
+                    分割払いのため、分割払いに対応したカードにのみ変更できます（1回目・2回目とも変わります）
                 </p>
             </div>
 
@@ -364,14 +364,9 @@
         // カード種別を設定（ラジオボタン形式）
         const cardTypeHidden = document.getElementById('edit_card_type_hidden');
 
-        // 分割払いの場合はhiddenフィールドを有効化し、ラジオボタンを無効化
-        if (isSplitPayment) {
-            cardTypeHidden.disabled = false;
-            cardTypeHidden.value = cardType;
-        } else {
-            cardTypeHidden.disabled = true;
-            cardTypeHidden.value = '';
-        }
+        // カード種別は常にラジオボタンで送信する（hiddenは使わない）
+        cardTypeHidden.disabled = true;
+        cardTypeHidden.value = '';
 
         document.querySelectorAll('#editModal .card-type-radio').forEach(radio => {
             radio.checked = (radio.value === cardType);
@@ -380,8 +375,9 @@
             const indicator = label.querySelector('.radio-indicator');
             const dot = label.querySelector('.radio-dot');
 
-            // 分割払いの場合はカード種別を変更不可にする
-            if (isSplitPayment) {
+            // 分割払いの場合は、分割払い対応カード（同じ締め日・引き落とし日）同士でのみ変更可
+            const splitAllowed = radio.dataset.splitAllowed === 'true' || radio.value === cardType;
+            if (isSplitPayment && !splitAllowed) {
                 radio.disabled = true;
                 label.classList.remove('cursor-pointer');
                 label.classList.add('cursor-not-allowed', 'opacity-60');
@@ -513,6 +509,7 @@
         document.querySelectorAll('#editModal .card-type-label').forEach(label => {
             label.addEventListener('click', function() {
                 const radio = this.querySelector('.card-type-radio');
+                if (radio.disabled) return;  // 選べないカード（分割払い非対応など）
                 const cardType = radio.value;
 
                 // 全てのカード種別の選択状態をリセット

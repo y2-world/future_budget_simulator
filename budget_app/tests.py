@@ -1779,3 +1779,123 @@ class PlanItemBulkEditTests(TestCase):
         response = Client().get(self.url, {'key': self.key})
         self.assertNotContains(response, '<script>alert(1)</script>')
         self.assertContains(response, '&lt;script&gt;alert(1)&lt;/script&gt;')
+
+
+class SplitPaymentCardChangeTests(TestCase):
+    """分割払いの見積りのカード種別変更（分割払い対応カード同士のみ可）"""
+
+    def setUp(self):
+        for title, key, order in [('ビックカメラSuicaカード', 'item_6', 1), ('ビューカード スタンダード', 'item_117', 2)]:
+            card = MonthlyPlanDefault(title=title, card_id=key, is_active=True,
+                                      closing_day=5, is_end_of_month=False, withdrawal_day=4, order=order)
+            card.save()
+            MonthlyPlanDefault.objects.filter(pk=card.pk).update(key=key, card_id=key)
+        rakuten = MonthlyPlanDefault(title='楽天カード', card_id='item_8', is_active=True,
+                                     closing_day=None, is_end_of_month=True, withdrawal_day=27, order=3)
+        rakuten.save()
+        MonthlyPlanDefault.objects.filter(pk=rakuten.pk).update(key='item_8', card_id='item_8')
+
+        from .forms import CreditEstimateForm
+        form = CreditEstimateForm({
+            'card_type': 'item_6', 'description': '新幹線', 'amount': 14300,
+            'purchase_date': '2026-11-28', 'is_split_payment': 'on',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        first = form.save()
+        self.group = first.split_payment_group
+        self.before = {p.split_payment_part: (p.billing_month, p.amount) for p in self._parts().values()}
+
+    def _parts(self):
+        return {p.split_payment_part: p for p in CreditEstimate.objects.filter(split_payment_group=self.group)}
+
+    def _edit(self, part, card_type):
+        target = self._parts()[part]
+        return Client().post(reverse('budget_app:credit_estimate_edit', args=[target.pk]), {
+            'card_type': card_type, 'description': '新幹線', 'amount': 14300,
+            'purchase_date': '2026-11-28', 'is_split_payment': 'on',
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+
+    def _assert_changed_to(self, card_type):
+        parts = self._parts()
+        self.assertEqual({p.card_type for p in parts.values()}, {card_type})
+        # 締め日・引き落とし日が同じカードなので請求月・金額は変わらない
+        self.assertEqual({k: (p.billing_month, p.amount) for k, p in parts.items()}, self.before)
+
+    def test_change_from_first_part_updates_both(self):
+        response = self._edit(1, 'item_117')
+        self.assertNotEqual(response.status_code, 400, response.content)
+        self._assert_changed_to('item_117')
+
+    def test_change_from_second_part_updates_both(self):
+        response = self._edit(2, 'item_117')
+        self.assertNotEqual(response.status_code, 400, response.content)
+        self._assert_changed_to('item_117')
+
+    def test_change_to_non_split_card_is_rejected(self):
+        response = self._edit(2, 'item_8')
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual({p.card_type for p in self._parts().values()}, {'item_6'})
+
+
+class SplitToBonusPaymentTests(TestCase):
+    """分割払い（2回払い）からボーナス払いへの変更"""
+
+    def setUp(self):
+        card = MonthlyPlanDefault(title='ビックカメラSuicaカード', card_id='item_6', is_active=True,
+                                  closing_day=5, is_end_of_month=False, withdrawal_day=4, order=1,
+                                  linked_bonus_payment_type='bic_camera')
+        card.save()
+        MonthlyPlanDefault.objects.filter(pk=card.pk).update(key='item_6', card_id='item_6')
+
+        from .forms import CreditEstimateForm
+        form = CreditEstimateForm({
+            'card_type': 'item_6', 'description': 'ライブ', 'amount': 14300,
+            'purchase_date': '2026-12-10', 'is_split_payment': 'on',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        self.group = form.save().split_payment_group
+
+    def _edit_to_bonus(self, part):
+        target = CreditEstimate.objects.get(split_payment_group=self.group, split_payment_part=part)
+        return Client().post(reverse('budget_app:credit_estimate_edit', args=[target.pk]), {
+            'card_type': 'item_6', 'description': 'ライブ', 'amount': 14300,
+            'purchase_date': '2026-12-10', 'is_bonus_payment': 'on', 'bonus_payment_type': 'bic_camera',
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+
+    def _assert_single_bonus_entry(self):
+        entries = list(CreditEstimate.objects.filter(description='ライブ'))
+        self.assertEqual(len(entries), 1, [(e.split_payment_part, e.is_bonus_payment) for e in entries])
+        e = entries[0]
+        self.assertTrue(e.is_bonus_payment)
+        self.assertFalse(e.is_split_payment)
+        self.assertIsNone(e.split_payment_part)
+        self.assertIsNone(e.split_payment_group)
+        self.assertEqual(e.amount, 14300)
+        # 12/6〜6/5 の利用は 8/4 支払い
+        self.assertEqual(e.due_date, date(2027, 8, 4))
+        self.assertEqual(e.billing_month, '2027-08')
+
+    def test_from_first_part(self):
+        response = self._edit_to_bonus(1)
+        self.assertNotEqual(response.status_code, 400, response.content)
+        self._assert_single_bonus_entry()
+
+    def test_from_second_part(self):
+        response = self._edit_to_bonus(2)
+        self.assertNotEqual(response.status_code, 400, response.content)
+        self._assert_single_bonus_entry()
+
+    def test_second_part_back_to_normal_payment_leaves_single_entry(self):
+        """2回目から分割を解除して通常払いに戻しても、二重に残らない"""
+        target = CreditEstimate.objects.get(split_payment_group=self.group, split_payment_part=2)
+        Client().post(reverse('budget_app:credit_estimate_edit', args=[target.pk]), {
+            'card_type': 'item_6', 'description': 'ライブ', 'amount': 14300, 'purchase_date': '2026-12-10',
+        }, HTTP_X_REQUESTED_WITH='XMLHttpRequest')
+        entries = list(CreditEstimate.objects.filter(description='ライブ'))
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertFalse(e.is_bonus_payment)
+        self.assertIsNone(e.split_payment_part)
+        self.assertEqual(e.amount, 14300)
+        # 12/10 利用 → 1/5 締め → 2/4 支払い
+        self.assertEqual(e.billing_month, '2027-02')
